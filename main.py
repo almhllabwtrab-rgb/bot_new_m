@@ -37,7 +37,7 @@ import telebot
 from telebot import types
 from flask import Flask, jsonify, request, Response
 
-from crop_templates import PRESETS
+from crop_templates import PRESETS, imread_unicode
 from generate_fallback_templates import ensure_templates
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -247,7 +247,8 @@ def init_db():
                 expires_at TEXT,
                 is_running INTEGER NOT NULL DEFAULT 0,
                 quest_settings_json TEXT,
-                map_settings_json TEXT
+                map_settings_json TEXT,
+                device_serial TEXT
             );
             CREATE TABLE IF NOT EXISTS codes (
                 code TEXT PRIMARY KEY,
@@ -258,6 +259,9 @@ def init_db():
                 used_at TEXT
             );
         """)
+        cols = [r["name"] for r in c.execute("PRAGMA table_info(castles)")]
+        if "device_serial" not in cols:
+            c.execute("ALTER TABLE castles ADD COLUMN device_serial TEXT")
         c.execute("UPDATE castles SET is_running = 0")
 
 
@@ -312,6 +316,11 @@ def can_manage(uid, castle):
 def db_set_running(castle_id, running):
     with DB_LOCK, connect() as c:
         c.execute("UPDATE castles SET is_running=? WHERE id=?", (1 if running else 0, castle_id))
+
+
+def db_set_device(castle_id, serial):
+    with DB_LOCK, connect() as c:
+        c.execute("UPDATE castles SET device_serial=? WHERE id=?", (serial or None, castle_id))
 
 
 def db_save_quest_settings(castle_id, settings):
@@ -428,8 +437,9 @@ class StepFailed(Exception):
 
 
 class AdbController:
-    def __init__(self):
-        self._serial = None
+    def __init__(self, serial=None):
+        self._fixed = serial or None      # serial this controller is bound to (None = default / auto)
+        self._serial = self._fixed
         self._lock = threading.Lock()
 
     @property
@@ -437,7 +447,7 @@ class AdbController:
         return CFG["adb_path"] or "adb"
 
     def _serial_args(self):
-        serial = self._serial or CFG["device_serial"]
+        serial = self._serial or self._fixed or CFG["device_serial"]
         return ["-s", serial] if serial else []
 
     def _run_raw(self, cmd, timeout):
@@ -459,7 +469,7 @@ class AdbController:
 
     def is_connected(self):
         """Returns (ok, message). Tries `adb connect` first for network serials (ip:port)."""
-        serial = CFG["device_serial"]
+        serial = self._fixed or CFG["device_serial"]
         try:
             if serial and ":" in serial:
                 self._run_raw([self.adb_path, "connect", serial], 15)
@@ -512,7 +522,47 @@ class AdbController:
         return package in out
 
 
-adb = AdbController()
+adb = AdbController()          # default controller (auto-selects when exactly one device is connected)
+_ADB_CACHE = {}
+_ADB_CACHE_LOCK = threading.Lock()
+
+
+def get_adb(serial):
+    """One controller per device serial (None -> default controller)."""
+    if not serial:
+        return adb
+    with _ADB_CACHE_LOCK:
+        if serial not in _ADB_CACHE:
+            _ADB_CACHE[serial] = AdbController(serial)
+        return _ADB_CACHE[serial]
+
+
+def list_devices():
+    """[(serial, state)] from `adb devices`. Raises AdbError if adb cannot run."""
+    proc = adb._run_raw([adb.adb_path, "devices"], 15)
+    out = []
+    for line in proc.stdout.decode(errors="ignore").splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2:
+            out.append((parts[0], parts[1]))
+    return out
+
+
+def resolve_serial(castle):
+    """Which device runs this castle? Returns (serial_or_None, error_text_or_None)."""
+    serial = (castle or {}).get("device_serial") or CFG["device_serial"]
+    if serial:
+        return serial, None
+    try:
+        ready = [d for d, st in list_devices() if st == "device"]
+    except AdbError:
+        return None, None            # the session itself will report the ADB problem clearly
+    if len(ready) == 1:
+        return ready[0], None
+    if len(ready) > 1:
+        return None, ("يوجد أكثر من جهاز متصل. حدّد جهاز القلعة بالأمر:\n/setdevice رقم_القلعة SERIAL\n"
+                      "الأجهزة: " + ", ".join(ready))
+    return None, None
 
 
 class TemplateMatcher:
@@ -532,7 +582,7 @@ class TemplateMatcher:
         cached = self._cache.get(name)
         if cached and cached[0] == mtime:
             return cached[1]
-        img = cv2.imread(path, cv2.IMREAD_COLOR)
+        img = imread_unicode(path)
         if img is None or img.size == 0:
             return None
         self._cache[name] = (mtime, img)
@@ -666,7 +716,8 @@ class _Ctx(dict):
 class GameBot:
     """Runs the actions of ONE session. Raises StopRequested when the stop flag is set."""
 
-    def __init__(self, castle_id, stop_event, expires_at):
+    def __init__(self, castle_id, stop_event, expires_at, device):
+        self.adb = device
         self.castle_id = castle_id
         self.stop = stop_event
         self.expires_at = expires_at
@@ -691,7 +742,7 @@ class GameBot:
 
     def screen(self):
         self.check_stop()
-        img = adb.screencap()
+        img = self.adb.screencap()
         self.H, self.W = img.shape[:2]
         return img
 
@@ -699,14 +750,14 @@ class GameBot:
         return matcher.find(self.screen(), name, threshold)
 
     def tap_norm(self, nx, ny):
-        adb.tap(nx * self.W, ny * self.H)
+        self.adb.tap(nx * self.W, ny * self.H)
 
     def tap_template(self, name, timeout=5.0, dx=0.0, dy=0.0):
         end = time.time() + max(0.0, float(timeout))
         while True:
             hit = self.find(name)
             if hit:
-                adb.tap(hit[0] + dx * self.W, hit[1] + dy * self.H)
+                self.adb.tap(hit[0] + dx * self.W, hit[1] + dy * self.H)
                 self.sleep(CFG["step_delay"])
                 return True
             if time.time() >= end:
@@ -718,7 +769,7 @@ class GameBot:
             hit = self.find("close_x")
             if not hit:
                 return
-            adb.tap(hit[0], hit[1])
+            self.adb.tap(hit[0], hit[1])
             self.sleep(0.8)
 
     def scroll_find(self, name, dx=0.0, dy=0.0, swipes=6):
@@ -726,7 +777,7 @@ class GameBot:
         def look():
             hit = self.find(name)
             if hit:
-                adb.tap(hit[0] + dx * self.W, hit[1] + dy * self.H)
+                self.adb.tap(hit[0] + dx * self.W, hit[1] + dy * self.H)
                 self.sleep(CFG["step_delay"])
                 return True
             return False
@@ -734,12 +785,12 @@ class GameBot:
         if look():
             return True
         for _ in range(swipes):                       # scroll down the list
-            adb.swipe(self.W * 0.5, self.H * 0.75, self.W * 0.5, self.H * 0.35, 450)
+            self.adb.swipe(self.W * 0.5, self.H * 0.75, self.W * 0.5, self.H * 0.35, 450)
             self.sleep(0.8)
             if look():
                 return True
         for _ in range(swipes * 2):                   # go back up (covers earlier rows)
-            adb.swipe(self.W * 0.5, self.H * 0.35, self.W * 0.5, self.H * 0.75, 450)
+            self.adb.swipe(self.W * 0.5, self.H * 0.35, self.W * 0.5, self.H * 0.75, 450)
             self.sleep(0.8)
             if look():
                 return True
@@ -757,7 +808,7 @@ class GameBot:
             elif "close" in step:
                 self.close_popups()
             elif "key" in step:
-                adb.key(step["key"])
+                self.adb.key(step["key"])
                 self.sleep(0.8)
             elif "tap_xy" in step:
                 pos = step["tap_xy"]
@@ -789,10 +840,10 @@ class GameBot:
         package = CFG["game_package"]
         if not package:
             return
-        if adb.is_app_foreground(package):
+        if self.adb.is_app_foreground(package):
             return
         self.log.info("game not in foreground - launching %s", package)
-        adb.launch(package)
+        self.adb.launch(package)
         self.sleep(CFG["app_launch_wait"])
         self.close_popups()
 
@@ -950,9 +1001,10 @@ MODE_TEXT = {
 
 
 class Session(threading.Thread):
-    def __init__(self, manager, castle_id, mode, stop_event):
+    def __init__(self, manager, castle_id, mode, stop_event, serial):
         super().__init__(name=f"session-{castle_id}", daemon=True)
         self.manager, self.castle_id, self.mode, self.stop_event = manager, castle_id, mode, stop_event
+        self.device = get_adb(serial)
 
     def run(self):
         started = time.time()
@@ -963,14 +1015,14 @@ class Session(threading.Thread):
         task_description, summary_title = MODE_TEXT[self.mode]
         elapsed = lambda: time.time() - started
         try:
-            ok, why = adb.is_connected()
+            ok, why = self.device.is_connected()
             if not ok:
                 notify_castle(castle, f"⚠️ تعذر بدء التشغيل\n\n{castle_line(castle)}\n"
                                       f"السبب: الجهاز غير متصل عبر ADB.\n{why}\n\n"
                                       "تأكد من اتصال الجهاز أو المحاكي ثم أعد المحاولة.")
                 return
             notify_castle(castle, txt_start(castle, task_description))
-            engine = GameBot(self.castle_id, self.stop_event, parse_dt(castle["expires_at"]))
+            engine = GameBot(self.castle_id, self.stop_event, parse_dt(castle["expires_at"]), self.device)
             engine.ensure_game()
             problems = []
             if self.mode in ("quests", "all"):
@@ -988,7 +1040,7 @@ class Session(threading.Thread):
             notify_castle(castle, f"⛔ توقف التشغيل لانتهاء الاشتراك\n\n{castle_line(castle)}\n"
                                   "فعّل كودًا جديدًا لمتابعة التشغيل.")
         except AdbError as exc:
-            connected, _msg = adb.is_connected()
+            connected, _msg = self.device.is_connected()
             m, s = divmod(int(elapsed()), 60)
             if not connected:
                 notify_castle(castle, f"⚠️ توقف التشغيل بسبب انقطاع الاتصال بالجهاز\n\n{castle_line(castle)}\n"
@@ -1004,10 +1056,12 @@ class Session(threading.Thread):
 
 
 class SessionManager:
+    """Several castles can run at the same time as long as they use DIFFERENT devices."""
+
     def __init__(self):
-        self._sessions = {}
+        self._sessions = {}        # castle_id -> (thread, stop_event, device_key)
         self._lock = threading.Lock()
-        self._device_lock = threading.Lock()   # one ADB device = one session at a time
+        self._device_locks = {}    # device_key -> Lock  (one session per device)
 
     def running_ids(self):
         with self._lock:
@@ -1017,6 +1071,11 @@ class SessionManager:
         with self._lock:
             return castle_id in self._sessions
 
+    def device_busy(self, serial):
+        key = serial or "default"
+        with self._lock:
+            return any(item[2] == key for item in self._sessions.values())
+
     def start(self, castle_id, mode="all"):
         if mode not in MODE_TEXT:
             mode = "all"
@@ -1025,14 +1084,19 @@ class SessionManager:
             return False, "القلعة غير موجودة."
         if subscription_info(castle)["state"] == "expired":
             return False, "⛔ انتهى اشتراك هذه القلعة. فعّل كودًا جديدًا لتتمكن من التشغيل."
+        serial, err = resolve_serial(castle)
+        if err:
+            return False, err
+        key = serial or "default"
         with self._lock:
             if castle_id in self._sessions:
                 return False, "هذه القلعة تعمل بالفعل."
-            if not self._device_lock.acquire(blocking=False):
+            dev_lock = self._device_locks.setdefault(key, threading.Lock())
+            if not dev_lock.acquire(blocking=False):
                 return False, "⏳ الجهاز مشغول بجلسة قلعة أخرى حاليًا."
             stop_event = threading.Event()
-            thread = Session(self, castle_id, mode, stop_event)
-            self._sessions[castle_id] = (thread, stop_event)
+            thread = Session(self, castle_id, mode, stop_event, serial)
+            self._sessions[castle_id] = (thread, stop_event, key)
         db_set_running(castle_id, True)
         thread.start()
         return True, "▶️ تم بدء الجلسة، سيصلك إشعار بالتقدم."
@@ -1049,21 +1113,26 @@ class SessionManager:
         with self._lock:
             removed = self._sessions.pop(castle_id, None)
             if removed:
-                self._device_lock.release()
+                self._device_locks[removed[2]].release()
         db_set_running(castle_id, False)
 
 
 manager = SessionManager()
 
 
-def live_shot(chat_id):
-    """Sends a live screenshot of the device to a chat (/shot)."""
-    ok, why = adb.is_connected()
+def live_shot(chat_id, castle=None):
+    """Sends a live screenshot of the castle's device (or the only connected device)."""
+    serial, err = resolve_serial(castle)
+    if err:
+        send_safe(chat_id, f"⚠️ {err}")
+        return False
+    device = get_adb(serial)
+    ok, why = device.is_connected()
     if not ok:
         send_safe(chat_id, f"⚠️ تعذر التقاط الشاشة: {why}")
         return False
     try:
-        img = adb.screencap()
+        img = device.screencap()
         done, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
         if not done:
             raise AdbError("فشل ترميز الصورة.")
@@ -1088,10 +1157,12 @@ HELP_TEXT = (
     "/panel — لوحة التحكم بالقلاع\n"
     "/run [رقم القلعة] [quests|map|all] — بدء التشغيل\n"
     "/stop [رقم القلعة] — إيقاف التشغيل\n"
-    "/shot — لقطة مباشرة من الجهاز\n"
+    "/shot [رقم القلعة] — لقطة مباشرة من الجهاز\n"
+    "/devices — الأجهزة المتصلة وحالتها\n"
     "/status — حالة القلاع والجهاز\n"
     "/redeem الكود — تفعيل كود اشتراك\n"
-    "/newcode أيام IGG_ID اسم_القلعة — (للمشرفين) إنشاء كود"
+    "/newcode أيام IGG_ID اسم_القلعة — (للمشرفين) إنشاء كود\n"
+    "/setdevice رقم_القلعة SERIAL|auto — (للمشرفين) ربط القلعة بجهاز"
 )
 
 
@@ -1103,12 +1174,37 @@ def guard(message):
     return True
 
 
+def devices_text():
+    try:
+        devices = list_devices()
+    except AdbError as exc:
+        return f"📱 الأجهزة: ⚠️ {exc}"
+    assigned = {}
+    for c in db_list_castles():
+        if c.get("device_serial"):
+            assigned.setdefault(c["device_serial"], []).append(f"#{c['id']} {c['castle_name']}")
+    lines = ["📱 الأجهزة:"]
+    seen = set()
+    for serial, state in devices:
+        seen.add(serial)
+        busy = " — ⚙️ مشغول" if manager.device_busy(serial) else ""
+        owner = " ← " + "، ".join(assigned[serial]) if serial in assigned else ""
+        lines.append(f"{'✅' if state == 'device' else '❌'} {serial} ({state}){busy}{owner}")
+    for serial, names in assigned.items():
+        if serial not in seen:
+            lines.append(f"⚪ {serial} (غير ظاهر في ADB) ← " + "، ".join(names))
+    if len(lines) == 1:
+        lines.append("لا يوجد أي جهاز متصل.")
+    return "\n".join(lines)
+
+
 def castle_status_text(castle):
     info = subscription_info(castle)
     running = "⚙️ يعمل الآن" if manager.is_running(castle["id"]) else "⏸ متوقف"
     left = f" — متبقي {info['days_left']} يوم" if info["state"] != "expired" else ""
+    device = castle.get("device_serial") or "تلقائي"
     return (f"{STATE_EMOJI[info['state']]} {castle['castle_name']} ({castle['igg_id']}) "
-            f"[#{castle['id']}]\nالاشتراك: {info['status']}{left}\nالحالة: {running}")
+            f"[#{castle['id']}]\nالاشتراك: {info['status']}{left}\nالحالة: {running}\nالجهاز: {device}")
 
 
 def panel_markup(castles):
@@ -1121,7 +1217,7 @@ def panel_markup(castles):
                types.InlineKeyboardButton("📋 المهام", callback_data=f"run:{c['id']}:quests"),
                types.InlineKeyboardButton("🗺 الخريطة", callback_data=f"run:{c['id']}:map"))
         kb.row(types.InlineKeyboardButton("⏹ إيقاف", callback_data=f"stop:{c['id']}"),
-               types.InlineKeyboardButton("📸 لقطة", callback_data="shot:0"))
+               types.InlineKeyboardButton("📸 لقطة", callback_data=f"shot:{c['id']}"))
     if CFG["webapp_url"].startswith("https://"):
         kb.row(types.InlineKeyboardButton("⚙️ فتح لوحة الإعدادات", web_app=types.WebAppInfo(url=CFG["webapp_url"])))
     return kb
@@ -1214,19 +1310,61 @@ def cmd_stop(message):
 
 @bot.message_handler(commands=["shot"])
 def cmd_shot(message):
-    if guard(message):
-        threading.Thread(target=live_shot, args=(message.chat.id,), daemon=True).start()
+    if not guard(message):
+        return
+    uid = message.from_user.id
+    token = next((a for a in message.text.split()[1:] if a.isdigit()), None)
+    castle = None
+    if token is not None:
+        castle, err = resolve_castle(uid, token)
+        if err:
+            bot.reply_to(message, err)
+            return
+    threading.Thread(target=live_shot, args=(message.chat.id, castle), daemon=True).start()
 
 
 @bot.message_handler(commands=["status"])
 def cmd_status(message):
     if not guard(message):
         return
-    ok, why = adb.is_connected()
-    lines = [f"📱 الجهاز: {'متصل ✅' if ok else 'غير متصل ❌ — ' + why}"]
+    lines = [devices_text()]
     castles = visible_castles(message.from_user.id)
     lines += ["", *(castle_status_text(c) + "\n" for c in castles)] if castles else ["", "لا توجد قلاع مسجلة."]
     bot.reply_to(message, "\n".join(lines).strip())
+
+
+@bot.message_handler(commands=["devices"])
+def cmd_devices(message):
+    if guard(message):
+        bot.reply_to(message, devices_text())
+
+
+@bot.message_handler(commands=["setdevice"])
+def cmd_setdevice(message):
+    if not guard(message):
+        return
+    if not is_admin(message.from_user.id):
+        bot.reply_to(message, "⛔ هذا الأمر للمشرفين فقط.")
+        return
+    parts = message.text.split()
+    usage = "الاستخدام:\n/setdevice رقم_القلعة SERIAL\n/setdevice رقم_القلعة auto  (إلغاء الربط)\nاعرف الأسماء من /devices"
+    if len(parts) != 3 or not parts[1].isdigit():
+        bot.reply_to(message, usage)
+        return
+    castle = db_get_castle(int(parts[1]))
+    if not castle:
+        bot.reply_to(message, "القلعة غير موجودة.")
+        return
+    serial = parts[2]
+    if serial.lower() == "auto":
+        db_set_device(castle["id"], None)
+        bot.reply_to(message, f"✅ القلعة #{castle['id']} ستختار الجهاز تلقائيًا.")
+        return
+    if not re.fullmatch(r"[A-Za-z0-9:._\-]{1,64}", serial):
+        bot.reply_to(message, "اسم الجهاز غير صالح.\n\n" + usage)
+        return
+    db_set_device(castle["id"], serial)
+    bot.reply_to(message, f"✅ تم ربط القلعة #{castle['id']} ({castle['castle_name']}) بالجهاز {serial}")
 
 
 @bot.message_handler(commands=["redeem"])
@@ -1275,8 +1413,13 @@ def on_callback(call):
     chat_id = call.message.chat.id if call.message else uid
     try:
         if action == "shot":
+            cid = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+            shot_castle = db_get_castle(cid) if cid else None
+            if shot_castle and not can_manage(uid, shot_castle):
+                bot.answer_callback_query(call.id, "القلعة غير موجودة أو ليست لك.", show_alert=True)
+                return
             bot.answer_callback_query(call.id, "جارٍ التقاط الشاشة...")
-            threading.Thread(target=live_shot, args=(chat_id,), daemon=True).start()
+            threading.Thread(target=live_shot, args=(chat_id, shot_castle), daemon=True).start()
             return
         castle = db_get_castle(int(parts[1]))
         if not can_manage(uid, castle):
@@ -1346,7 +1489,7 @@ def castle_public(castle):
     return {
         "id": castle["id"], "castle_name": castle["castle_name"], "igg_id": castle["igg_id"],
         "expires_at": info["expires_at"], "status": info["status"], "state": info["state"],
-        "days_left": info["days_left"], "is_running": manager.is_running(castle["id"]),
+        "days_left": info["days_left"], "is_running": manager.is_running(castle["id"]), "device_serial": castle.get("device_serial"),
         "quest_settings": castle["quest_settings"], "map_settings": castle["map_settings"],
     }
 
@@ -1445,7 +1588,7 @@ def api_shot(castle_id):
     castle, err = api_castle(uid, castle_id)
     if err:
         return err
-    threading.Thread(target=live_shot, args=(uid,), daemon=True).start()
+    threading.Thread(target=live_shot, args=(uid, castle), daemon=True).start()
     return jsonify(ok=True, message="سيتم إرسال اللقطة إلى محادثة تيليجرام.")
 
 
@@ -1594,6 +1737,7 @@ function render() {
     el("div", {class: "row"}, el("div", {}, el("b", {}, c.castle_name), el("div", {class: "muted"}, "IGG: " + c.igg_id)),
       el("span", {class: "badge s-" + c.state}, c.status)),
     el("div", {class: "row"}, el("span", {class: "muted"}, "ينتهي الاشتراك"), el("span", {dir: "ltr"}, c.expires_at || "—")),
+    el("div", {class: "row"}, el("span", {class: "muted"}, "الجهاز"), el("span", {dir: "ltr"}, c.device_serial || "تلقائي")),
     el("div", {class: "row"}, el("span", {class: "muted"}, "الحالة"), el("span", {}, c.is_running ? "⚙️ يعمل الآن" : "⏸ متوقف")),
     el("div", {class: "actions", style: "margin-top:10px"},
       el("button", {class: "btn wide", disabled: c.state === "expired" || c.is_running, onclick: () => runMode("all")}, "▶️ تشغيل الكل"),
@@ -1703,7 +1847,7 @@ def selftest():
 
     with tempfile.TemporaryDirectory() as tmp:
         ensure_templates(os.path.join(tmp, "t"))
-        tpl = cv2.imread(os.path.join(tmp, "t", "search_btn.png"))
+        tpl = imread_unicode(os.path.join(tmp, "t", "search_btn.png"))
         rng = np.random.default_rng(1)
         screen = rng.integers(0, 255, (1920, 1080, 3), dtype=np.uint8)
         h, w = tpl.shape[:2]
@@ -1720,6 +1864,18 @@ def selftest():
 
         global DB_PATH
         old = DB_PATH
+        legacy = os.path.join(tmp, "legacy.db")
+        conn = sqlite3.connect(legacy)
+        conn.execute("CREATE TABLE castles (id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL, "
+                     "castle_name TEXT NOT NULL, igg_id TEXT NOT NULL UNIQUE, expires_at TEXT, "
+                     "is_running INTEGER NOT NULL DEFAULT 0, quest_settings_json TEXT, map_settings_json TEXT)")
+        conn.commit()
+        conn.close()
+        DB_PATH = legacy
+        init_db()
+        with connect() as c:
+            if "device_serial" not in [r["name"] for r in c.execute("PRAGMA table_info(castles)")]:
+                problems.append("database migration did not add device_serial")
         DB_PATH = os.path.join(tmp, "test.db")
         try:
             init_db()
@@ -1764,8 +1920,13 @@ def main():
     if not CFG["admin_ids"] and not CFG["allowed_user_ids"]:
         log.warning("admin_ids and allowed_user_ids are empty - nobody can use the bot. Set them first.")
     start_web_server()
-    ok, why = adb.is_connected()
-    log.info("ADB device: %s", "connected" if ok else f"not connected ({why}) - will be checked when a session starts")
+    try:
+        ready = [d for d, st in list_devices() if st == "device"]
+        ok = bool(ready)
+        log.info("ADB devices ready: %s", ", ".join(ready) if ready else "none - will be checked when a session starts")
+    except AdbError as exc:
+        ok = False
+        log.info("ADB not available yet: %s", exc)
     try:
         bot.remove_webhook()
     except Exception as exc:
@@ -1773,7 +1934,8 @@ def main():
     try:
         bot.set_my_commands([types.BotCommand(c, d) for c, d in [
             ("start", "بدء"), ("panel", "لوحة التحكم"), ("run", "بدء التشغيل"), ("stop", "إيقاف التشغيل"),
-            ("shot", "لقطة مباشرة"), ("status", "الحالة"), ("redeem", "تفعيل كود"), ("newcode", "إنشاء كود (مشرف)")]])
+            ("shot", "لقطة مباشرة"), ("status", "الحالة"), ("devices", "الأجهزة"),
+            ("redeem", "تفعيل كود"), ("newcode", "إنشاء كود (مشرف)"), ("setdevice", "ربط قلعة بجهاز (مشرف)")]])
     except Exception as exc:
         log.warning("set_my_commands failed: %s", exc)
     if CFG["notify_chat_id"]:
